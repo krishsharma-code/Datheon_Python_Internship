@@ -90,6 +90,29 @@ goes missing or stops covering `md`. The local hygiene check applies the same
 rule: a markdown line with exactly two trailing spaces is a line break, not a
 defect.
 
+## Line endings are a declaration, not a defect
+
+The hygiene check reads the working tree, and the working tree is not the same on
+three runners. `.gitattributes` is what decides that, so the audit reads it first
+and applies git's own precedence — last matching rule wins, a bare pattern
+matches a basename at any depth, a pattern with a slash matches the whole path,
+and `!attr` clears what an earlier rule set:
+
+| Declared | The audit's reading |
+| --- | --- |
+| `binary` or `-text` | Not text. No hook may read it, so it is skipped before the bytes are decoded. |
+| `eol=lf`, `eol=crlf`, `text`, `text=auto` | Git converts the endings, so CRLF in the working tree is a checkout artefact. The other two checks still run. |
+| Anything else | Checked as-is. A CRLF file no rule covers is still a finding. |
+
+Without that, `* text=auto eol=lf` — the rule this repository has carried since
+Day 24 — was invisible to the audit, and the four `windows-latest` cells of the
+matrix failed on a tree that was correct: the checkout puts CRLF in the working
+tree, the audit reported nine files it should not have, and a gate that reddens
+an entire platform teaches a reader to skim past it. `normalises_newlines` and
+`declares_binary` are the two questions the audit asks per path; the tests pin
+both, plus the case that still fails, because a check with no false-negative
+neighbour is a check nobody has tested.
+
 ## What the first run found
 
 The hygiene half of the audit reads the files git tracks — the same set the hooks

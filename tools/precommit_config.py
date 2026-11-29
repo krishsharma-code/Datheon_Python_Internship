@@ -75,6 +75,7 @@ the five tools remain standard-library only.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import re
 import subprocess
@@ -91,6 +92,7 @@ except ModuleNotFoundError:  # pragma: no cover - the 3.10 cell needs the backpo
     import tomli as tomllib  # type: ignore[no-redef]
 
 __all__ = [
+    "ATTRIBUTES",
     "CONFIG",
     "DOC",
     "FINDING_CODES",
@@ -98,6 +100,7 @@ __all__ = [
     "MKDOCS",
     "PYPROJECT",
     "REQUIRED_HOOKS",
+    "AttributeRule",
     "Finding",
     "Hook",
     "Repo",
@@ -109,13 +112,18 @@ __all__ = [
     "build_parser",
     "config_line_length",
     "flake8_line_length",
+    "declares_binary",
     "is_floating_rev",
     "load_document",
+    "load_gitattributes",
     "main",
     "nav_pages",
+    "normalises_newlines",
     "option_value",
+    "parse_gitattributes",
     "parse_repos",
     "parse_version",
+    "path_attributes",
     "project_floors",
     "read_text",
     "render_report",
@@ -137,6 +145,12 @@ EXIT_UNMEASURABLE = 2
 
 #: The hook configuration itself.
 CONFIG = ".pre-commit-config.yaml"
+
+#: The file that tells git which paths are text, which are binary, and which
+#: line ending a checkout should carry. The hygiene audit honours it for the
+#: same reason git does: a CRLF byte in a file declared ``eol=lf`` is a checkout
+#: artefact, not a defect in the file.
+ATTRIBUTES = ".gitattributes"
 
 #: Where the formatter and linter floors are declared.
 PYPROJECT = "pyproject.toml"
@@ -1109,6 +1123,157 @@ def walk_files(root: Path) -> Iterator[Path]:
         yield path
 
 
+@dataclass(frozen=True)
+class AttributeRule:
+    """One line of ``.gitattributes``: a path pattern and what it declares.
+
+    Attributes are stored exactly as git spells them, with two markers of its
+    own: ``"set"`` for a bare ``text``, and ``"unset"`` for ``-text``.
+
+    Attributes:
+        pattern: The path pattern, as written.
+        attributes: Attribute name mapped to its value or marker.
+    """
+
+    pattern: str
+    attributes: Mapping[str, str]
+
+    def matches(self, relative: str) -> bool:
+        """Report whether this rule applies to a repository-relative path.
+
+        The matching follows git's own rule: a pattern containing a slash is
+        matched against the whole path (a leading slash anchors it to the
+        root), and a pattern without one is matched against the basename at any
+        depth. ``**/`` also matches no directory at all, so ``a/**/b`` covers
+        ``a/b``.
+
+        Args:
+            relative: The path, relative to the repository root, in POSIX form.
+
+        Returns:
+            ``True`` when the pattern selects the path.
+        """
+        anchored = self.pattern.startswith("/")
+        body = self.pattern.lstrip("/")
+        if anchored or "/" in body:
+            candidates = [body]
+            if "**/" in body:
+                candidates.append(body.replace("**/", ""))
+            return any(fnmatch.fnmatchcase(relative, candidate) for candidate in candidates)
+        return fnmatch.fnmatchcase(relative.rsplit("/", 1)[-1], body)
+
+
+def parse_gitattributes(text: str) -> List[AttributeRule]:
+    """Read ``.gitattributes`` into the rules it declares, in file order.
+
+    Order matters: git applies the *last* matching rule for each attribute, so
+    the rules are kept exactly as written rather than merged here. Blank lines
+    and ``#`` comments are skipped. Quoted patterns containing spaces are not
+    supported — this repository has none, and a silently mis-parsed pattern is
+    worse than an unsupported one.
+
+    Args:
+        text: The file's contents.
+
+    Returns:
+        One rule per non-comment line.
+    """
+    rules: List[AttributeRule] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        attributes: Dict[str, str] = {}
+        for field_text in fields[1:]:
+            if field_text.startswith("-"):
+                attributes[field_text[1:]] = "unset"
+            elif field_text.startswith("!"):
+                attributes[field_text[1:]] = "unspecified"
+            elif "=" in field_text:
+                name, _, value = field_text.partition("=")
+                attributes[name] = value
+            else:
+                attributes[field_text] = "set"
+        rules.append(AttributeRule(fields[0], attributes))
+    return rules
+
+
+def load_gitattributes(root: Path, path: Optional[Path] = None) -> List[AttributeRule]:
+    """Load the rules from a tree's ``.gitattributes``.
+
+    Args:
+        root: The repository root.
+        path: The attributes file, if not the root's ``.gitattributes``.
+
+    Returns:
+        The rules, or an empty list when the file is absent or unreadable.
+    """
+    text = read_text(root / ATTRIBUTES if path is None else path)
+    if text is None:
+        return []
+    return parse_gitattributes(text)
+
+
+def path_attributes(relative: str, rules: Sequence[AttributeRule]) -> Dict[str, str]:
+    """Resolve the attributes that apply to one path.
+
+    Every matching rule contributes, in file order, so a later rule wins — and
+    ``!attr`` clears a value an earlier rule set, which is what git means by
+    *unspecified*.
+
+    Args:
+        relative: The path, relative to the repository root, in POSIX form.
+        rules: The rules, in the order the file declares them.
+
+    Returns:
+        The merged attributes for the path.
+    """
+    merged: Dict[str, str] = {}
+    for rule in rules:
+        if not rule.matches(relative):
+            continue
+        for name, value in rule.attributes.items():
+            if value == "unspecified":
+                merged.pop(name, None)
+            else:
+                merged[name] = value
+    return merged
+
+
+def declares_binary(attributes: Mapping[str, str]) -> bool:
+    """Report whether git is told to treat a path as binary.
+
+    Args:
+        attributes: The resolved attributes for one path.
+
+    Returns:
+        ``True`` for ``binary`` or ``-text``, either of which means the file is
+        not text and no hygiene hook may read it.
+    """
+    return attributes.get("binary") == "set" or attributes.get("text") == "unset"
+
+
+def normalises_newlines(attributes: Mapping[str, str]) -> bool:
+    """Report whether git converts a path's line endings.
+
+    A path covered by ``eol=lf``, ``eol=crlf`` or ``text``/``text=auto`` has its
+    endings converted on commit, so whatever the working tree carries is a
+    checkout decision rather than a defect in the file. Only a path with no such
+    attribute is checked for CRLF. ``-text`` is *not* converting — it marks the
+    file binary, and :func:`declares_binary` removes it before this is asked.
+
+    Args:
+        attributes: The resolved attributes for one path.
+
+    Returns:
+        ``True`` when git governs the path's line endings.
+    """
+    if attributes.get("eol") in {"lf", "crlf"}:
+        return True
+    return attributes.get("text") in {"set", "auto", "true"}
+
+
 def _line_problems(text: str, markdown: bool) -> List[Tuple[int, str]]:
     """Find the lines a hygiene hook would rewrite.
 
@@ -1139,6 +1304,14 @@ def audit_whitespace(
 ) -> List[Finding]:
     """Check the tracked files against the three hygiene hooks.
 
+    The hooks see the working tree, and so does this check — but the working
+    tree is not the same on three runners. ``.gitattributes`` is what decides
+    that, so it is read first: a path declared ``binary`` is skipped, and a path
+    whose line endings git converts (``eol=lf``, ``text=auto``) is not reported
+    for the CRLF a Windows checkout leaves behind. Without that, the audit
+    called a correct tree broken on every ``windows-latest`` cell, and a gate
+    that cries wolf on a whole platform is a gate people learn to ignore.
+
     Args:
         root: The repository root.
         files: Repository-relative paths to check. Defaults to git's index.
@@ -1153,9 +1326,13 @@ def audit_whitespace(
         if listed is None:
             listed = [path.relative_to(root).as_posix() for path in walk_files(root)]
         files = listed
+    rules = load_gitattributes(root)
     findings: List[Finding] = []
     for relative in files:
         path = root / relative
+        attributes = path_attributes(relative, rules)
+        if declares_binary(attributes):
+            continue
         if path.suffix.lower() in BINARY_SUFFIXES:
             continue
         try:
@@ -1170,7 +1347,7 @@ def audit_whitespace(
             findings.append(Finding("precommit.whitespace", f"{relative} is not valid UTF-8"))
             continue
         problems: List[str] = []
-        if b"\r\n" in data:
+        if b"\r\n" in data and not normalises_newlines(attributes):
             problems.append("CRLF line endings")
         if text and not text.endswith("\n"):
             problems.append("no final newline")

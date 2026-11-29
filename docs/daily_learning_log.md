@@ -3826,3 +3826,98 @@ nothing about it can make a green build red.
 | `python tools/release.py` | PASS — the `[Unreleased]` entry parses |
 | `python tools/coverage_gate.py --minimum 90` | PASS — floor met with the new test file |
 | `python tools/final_verification.py` | PASS — freeze re-cut over the new files |
+
+---
+
+## Day 37 — Maintenance: a gate that honours the declaration it audits
+
+**Branch:** `fix/datheon-day-37-gitattributes` · **PR:** #41
+**Date:** 2026-11-29 · **Mode:** maintenance (§5 backlog — every ledger row is `done`)
+**Scope:** Backlog §5 — *fix the Windows cells*. `tests/test_precommit_config.py`
+has been red on all four `windows-latest` cells since Day 34. The cause was one
+line in the audit, not nine defects in the tree: `audit_whitespace` reported
+`CRLF line endings` for any tracked file whose bytes contained `\r\n`, without
+asking whether git had put them there. On Windows the checkout does, so the
+audit failed a tree that was correct on every platform and the Day 24 matrix —
+the only place it shows — carried four red cells that said nothing about the code.
+
+### Milestones
+
+- `tools/precommit_config.py` grew a small `.gitattributes` reader:
+  `parse_gitattributes` (ordered rules, `attr`, `attr=value`, `-attr`, `!attr`),
+  `AttributeRule.matches` (git's precedence: a bare pattern matches a basename at
+  any depth, a pattern with a slash matches the whole path, a leading slash
+  anchors at the root, `a/**/b` also covers `a/b`), `path_attributes` (last
+  matching rule wins, `!attr` clears), `declares_binary` (`binary` or `-text`)
+  and `normalises_newlines` (`eol=lf`, `eol=crlf`, `text`, `text=auto`).
+- `audit_whitespace` reads those rules once per run, skips a path declared
+  binary *before* decoding it, and withholds the CRLF finding from a path whose
+  endings git converts. The trailing-whitespace and final-newline checks still
+  run on every text file, so the fix removes one false positive and nothing else.
+- `docs/precommit.md` gains a section on the three readings — binary, converting,
+  and uncovered — with the table a reader can check a path against.
+- 20 new test functions in `tests/test_precommit_config.py`: the parser on
+  comments, blank lines and the three attribute markers; the matcher on basenames,
+  slashed patterns, anchors and `**`; the audit on a CRLF file that is covered
+  (clean), uncovered (a finding), and explicitly unspecified (a finding again);
+  and one test that walks the real index and asserts the committed
+  `.gitattributes` governs every tracked file that is not declared binary.
+- `CHANGELOG.md` records the fix under `[Unreleased] → Fixed`; the §5 backlog
+  item is struck through in `docs/internship_milestones_plan.md`.
+
+### Architectural decisions
+
+1. **A declaration outranks an observation.** Every other check in this module
+   compares two files. This one compares a file to the working tree, which is
+   the one thing in a repository that is *supposed* to differ between runners —
+   `.gitattributes` exists precisely to describe how. Reading it is not leniency;
+   it is the only way the check can mean the same thing on three operating
+   systems.
+2. **The fix narrows one finding, not the gate.** The alternative — stop checking
+   CRLF altogether — would have made the matrix green by deleting the check. A
+   path no rule covers still fails, and the tests pin that case next to the case
+   that passes, so a future "simplification" that widens the tolerance breaks a
+   test rather than a reviewer's trust.
+3. **Binary is decided before the bytes are read.** A `binary` declaration now
+   short-circuits the suffix list and the null-byte probe, which is both faster
+   and more honest: the file was never text, so decoding it was never meaningful.
+4. **`-text` is not a line-ending rule.** It marks a file binary. `normalises_newlines`
+   therefore answers `False` for it, and `declares_binary` removes the path
+   first — two questions with one owner each, rather than one predicate that
+   returns "yes" for two different reasons.
+5. **The regression guard lives on the real index.** A fixture tree proves the
+   parser; only the committed tree proves the repository is covered by its own
+   rule. That test would have caught the Day 34 breakage on the day it landed.
+
+### Defects found
+
+| Defect | Where | What it would have done |
+| --- | --- | --- |
+| The CRLF finding ignored `.gitattributes` | `tools/precommit_config.py`, `audit_whitespace` | Reported nine correct files as defects on every `windows-latest` cell — four red cells out of twelve, for a tree that was identical to the one that passed on Linux. |
+| `normalises_newlines` answered for two questions at once | the same module | The first draft returned `True` for `-text` (binary) as well as for `eol=lf`, which made the predicate unreadable and would have hidden a genuinely uncovered CRLF file if the skip order ever changed. The test written against it failed, and the predicate now answers only the line-ending question. |
+
+### Lessons
+
+1. **A gate that is red on a platform is a gate people skip.** Nine failures with
+   one cause is not nine times the signal — it is a lesson in ignoring the tool.
+   The cost of the false positive was paid by every later run on that platform.
+2. **Test the declaration, not the checkout.** Anything that reads the working
+   tree has to ask what the working tree is *supposed* to look like; the answer
+   is already committed, two directories up.
+3. **Write the negative case in the same test file.** "CRLF is tolerated" is half
+   a specification. "CRLF is tolerated where declared and reported where it is
+   not" is the whole of it, and it is the half that keeps the check alive.
+4. **Fix the cause the matrix names.** The four red cells pointed at line endings;
+   the tempting fix was to make the test skip on Windows. That would have moved
+   the failure into the place nobody looks.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| `python -m compileall` | clean |
+| `flake8 .` | 0 findings |
+| `black --check .` | unchanged, 110 files |
+| `pytest` | passing, 0 failed (149 test functions in `tests/test_precommit_config.py`) |
+| `python tools/precommit_config.py` | PASS — 3 repos, 9 hooks, every tracked file clean |
+| `python tools/final_verification.py` | PASS — 23/23 checks green, freeze re-cut over the changed files |

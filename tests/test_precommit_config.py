@@ -996,6 +996,143 @@ def test_audit_whitespace_uses_the_git_index(tree: Path):
     assert pc.audit_whitespace(tree, runner=runner) == []
 
 
+# --- .gitattributes ------------------------------------------------------
+def test_parse_gitattributes_reads_a_pattern_and_its_attributes():
+    rules = pc.parse_gitattributes("* text=auto eol=lf\n")
+
+    assert len(rules) == 1
+    assert rules[0].pattern == "*"
+    assert rules[0].attributes == {"text": "auto", "eol": "lf"}
+
+
+def test_parse_gitattributes_skips_comments_and_blank_lines():
+    text = "# a comment\n\n*.png binary\n   \n"
+
+    rules = pc.parse_gitattributes(text)
+
+    assert [rule.pattern for rule in rules] == ["*.png"]
+
+
+def test_parse_gitattributes_distinguishes_set_unset_and_unspecified():
+    rules = pc.parse_gitattributes("*.bin -text\n*.dat binary !eol\n")
+
+    assert rules[0].attributes == {"text": "unset"}
+    assert rules[1].attributes == {"binary": "set", "eol": "unspecified"}
+
+
+def test_parse_gitattributes_returns_nothing_for_empty_text():
+    assert pc.parse_gitattributes("") == []
+
+
+def test_path_attributes_lets_the_last_matching_rule_win():
+    rules = pc.parse_gitattributes("* text=auto eol=lf\n*.png binary\n")
+
+    assert pc.path_attributes("docs/logo.png", rules) == {
+        "text": "auto",
+        "eol": "lf",
+        "binary": "set",
+    }
+
+
+def test_path_attributes_matches_a_bare_pattern_against_the_basename():
+    rules = pc.parse_gitattributes("*.md eol=lf\n")
+
+    assert pc.path_attributes("docs/deep/page.md", rules) == {"eol": "lf"}
+    assert pc.path_attributes("docs/deep/page.py", rules) == {}
+
+
+def test_path_attributes_matches_a_slashed_pattern_against_the_full_path():
+    rules = pc.parse_gitattributes("docs/*.md eol=lf\n")
+
+    assert pc.path_attributes("docs/index.md", rules) == {"eol": "lf"}
+    assert pc.path_attributes("other/index.md", rules) == {}
+
+
+def test_path_attributes_anchors_a_leading_slash_at_the_root():
+    rules = pc.parse_gitattributes("/README.md eol=lf\n")
+
+    assert pc.path_attributes("README.md", rules) == {"eol": "lf"}
+
+
+def test_path_attributes_lets_a_double_star_match_no_directory():
+    rules = pc.parse_gitattributes("docs/**/*.md eol=lf\n")
+
+    assert pc.path_attributes("docs/index.md", rules) == {"eol": "lf"}
+    assert pc.path_attributes("docs/api/index.md", rules) == {"eol": "lf"}
+
+
+def test_path_attributes_clears_a_value_a_later_rule_unspecifies():
+    rules = pc.parse_gitattributes("*.txt eol=lf\n*.txt !eol\n")
+
+    assert pc.path_attributes("notes.txt", rules) == {}
+
+
+def test_load_gitattributes_returns_nothing_without_the_file(tree: Path):
+    assert pc.load_gitattributes(tree) == []
+
+
+def test_load_gitattributes_reads_the_tree_it_is_given(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "* text=auto eol=lf\n")
+
+    assert [rule.pattern for rule in pc.load_gitattributes(tree)] == ["*"]
+
+
+def test_declares_binary_accepts_binary_and_minus_text():
+    assert pc.declares_binary({"binary": "set"}) is True
+    assert pc.declares_binary({"text": "unset"}) is True
+    assert pc.declares_binary({"text": "auto"}) is False
+
+
+def test_normalises_newlines_covers_every_converting_declaration():
+    assert pc.normalises_newlines({"eol": "lf"}) is True
+    assert pc.normalises_newlines({"eol": "crlf"}) is True
+    assert pc.normalises_newlines({"text": "auto"}) is True
+    assert pc.normalises_newlines({"text": "set"}) is True
+    assert pc.normalises_newlines({}) is False
+    assert pc.normalises_newlines({"text": "unset"}) is False
+
+
+def test_audit_whitespace_tolerates_crlf_when_attributes_declare_lf(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "* text=auto eol=lf\n")
+    (tree / "windows.txt").write_bytes(b"one\r\ntwo\r\n")
+
+    assert pc.audit_whitespace(tree, ["windows.txt"]) == []
+
+
+def test_audit_whitespace_still_reports_crlf_the_attributes_do_not_cover(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "*.md eol=lf\n")
+    (tree / "windows.txt").write_bytes(b"one\r\ntwo\r\n")
+
+    findings = pc.audit_whitespace(tree, ["windows.txt"])
+
+    assert "CRLF line endings" in findings[0].message
+
+
+def test_audit_whitespace_reports_crlf_when_a_rule_unspecifies_it(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "* eol=lf\n*.txt !eol\n")
+    (tree / "windows.txt").write_bytes(b"one\r\ntwo\r\n")
+
+    findings = pc.audit_whitespace(tree, ["windows.txt"])
+
+    assert "CRLF line endings" in findings[0].message
+
+
+def test_audit_whitespace_skips_a_file_declared_binary(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "*.dat binary\n")
+    (tree / "blob.dat").write_bytes(b"one\r\ntwo")  # CRLF and no final newline
+
+    assert pc.audit_whitespace(tree, ["blob.dat"]) == []
+
+
+def test_audit_whitespace_still_reads_a_text_file_the_attributes_cover(tree: Path):
+    _write(tree, pc.ATTRIBUTES, "* text=auto eol=lf\n")
+    _write(tree, "dirty.py", "x = 1")
+
+    findings = pc.audit_whitespace(tree, ["dirty.py"])
+
+    assert "no final newline" in findings[0].message
+
+
 # --- the whole audit -----------------------------------------------------
 def test_audit_tree_passes_a_clean_tree(tree: Path):
     report = pc.audit_tree(tree, FakeGit(stdout="index.md\0"))
@@ -1170,6 +1307,22 @@ def test_the_real_dev_extra_installs_pre_commit():
 
 def test_the_real_tree_would_pass_the_hygiene_hooks():
     assert pc.audit_whitespace(ROOT) == []
+
+
+def test_the_real_attributes_govern_the_line_endings_of_every_tracked_file():
+    listed = pc.tracked_files(ROOT)
+    if listed is None:  # pragma: no cover - an exported tarball has no index
+        pytest.skip("no git index to read")
+    rules = pc.load_gitattributes(ROOT)
+
+    uncovered = [
+        relative
+        for relative in listed
+        if not pc.declares_binary(pc.path_attributes(relative, rules))
+        and not pc.normalises_newlines(pc.path_attributes(relative, rules))
+    ]
+
+    assert uncovered == []
 
 
 def test_the_real_page_documents_every_code():
