@@ -164,6 +164,23 @@ cannot disagree. `tools/release.py` audits the structure of this file, and
   and the coverage gate re-reads that report, so the whole verification costs
   one suite pass rather than two. `docs/final_verification.md` records the run.
 
+### Fixed
+
+- **The hygiene audit reads `.gitattributes` before it judges a file (Day 37).**
+  `tools/precommit_config.py` reported `CRLF line endings` for any tracked file
+  whose bytes contained `\r\n`, without asking whether git had put them there.
+  On the four `windows-latest` cells of the Day 24 matrix the checkout is the
+  only source of CRLF, so the audit called a correct tree broken on a whole
+  platform — nine tests red for one cause, and a gate a reader learns to ignore.
+  The audit now parses `.gitattributes` into ordered rules (`parse_gitattributes`),
+  resolves the attributes that apply to a path with git's own precedence
+  (`path_attributes`), skips a path declared `binary` or `-text`
+  (`declares_binary`), and withholds the CRLF finding from a path whose endings
+  git converts — `eol=lf`, `eol=crlf`, `text`, `text=auto`
+  (`normalises_newlines`). A path the attributes do not cover is still reported,
+  so the check keeps its teeth: 20 new test functions, including one that asserts
+  the committed `.gitattributes` governs every tracked text file.
+
 ## [1.1.0] - 2026-11-14
 
 The distribution release: the five tools become an installable package with a
